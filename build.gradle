@@ -217,7 +217,6 @@ tasks.withType(net.minecraftforge.gradle.common.tasks.DownloadAssets).configureE
 tasks.withType(Jar).configureEach {
     from(rootProject.file('LICENSE')) { into 'META-INF/pixelmc' }
     from(rootProject.file('NOTICE')) { into 'META-INF/pixelmc' }
-    from(rootProject.file('LICENSE-EXCEPTION.md')) { into 'META-INF/pixelmc' }
 }
 
 tasks.named('processResources').configure {
