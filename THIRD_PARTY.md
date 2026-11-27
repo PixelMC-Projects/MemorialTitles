@@ -13,6 +13,6 @@
 
 ## Project license scope
 
-AGPL-3.0-only applies to PixelMC-authored code, not to third-party dependencies or assets. Their original licenses and notices remain in force. Minecraft default-skin thumbnails are Mojang/Microsoft artwork and are not relicensed as PixelMC code.
+Apache-2.0 applies to PixelMC-authored code, not to third-party dependencies or assets. Their original licenses and notices remain in force. Minecraft default-skin thumbnails are Mojang/Microsoft artwork and are not relicensed as PixelMC code.
 
 The installed frontend dependency inventory and original license texts are retained under `web-console/public/licenses`; this inventory includes build tools as well as runtime packages.

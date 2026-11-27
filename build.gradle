@@ -146,7 +146,6 @@ tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8'; options.
 tasks.withType(Jar).configureEach {
     from(rootProject.file('LICENSE')) { into 'META-INF/pixelmc' }
     from(rootProject.file('NOTICE')) { into 'META-INF/pixelmc' }
-    from(rootProject.file('LICENSE-EXCEPTION.md')) { into 'META-INF/pixelmc' }
 }
 
 tasks.named('processResources').configure {
