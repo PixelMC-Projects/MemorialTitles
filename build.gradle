@@ -7,7 +7,7 @@ buildscript {
     dependencies { classpath 'net.minecraftforge.gradle:ForgeGradle:6.0.54' }
 }
 apply plugin: 'net.minecraftforge.gradle'
-version = '0.5.0-hub.2'
+version = '0.5.0-hub.3'
 group = 'cn.pixelmc.memorialtitles'
 base { archivesName = 'memorialtitles-forge-1.20.1' }
 java { toolchain { languageVersion = JavaLanguageVersion.of(17) } }

@@ -64,3 +64,11 @@ web-console/design-qa.md
 web-console/docs/
 tools/
 docs/
+
+# Java formatting entry
+!tools/
+tools/*
+!tools/format-java.ps1
+!docs/
+docs/*
+!docs/java-formatting.md
