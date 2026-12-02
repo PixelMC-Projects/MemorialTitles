@@ -72,3 +72,4 @@ tools/*
 !docs/
 docs/*
 !docs/java-formatting.md
+!docs/logo.png

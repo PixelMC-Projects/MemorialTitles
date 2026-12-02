@@ -5,6 +5,7 @@ license="Apache-2.0"
 modId="memorialtitles"
 version="${version}"
 displayName="MemorialTitles 纪念称号"
+logoFile="logo.png"
 authors="PixelMC"
 description='''跨存档称号收藏、隐私与管理。需配置独立 MariaDB。'''
 [[dependencies.memorialtitles]]
