@@ -3,61 +3,27 @@ package cn.pixelmc.memorialtitles.web;
 import static cn.pixelmc.memorialtitles.domain.Model.*;
 
 import cn.pixelmc.memorialtitles.service.*;
+
 import com.google.gson.*;
 import com.sun.net.httpserver.*;
+
 import java.io.*;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.*;
-import java.security.*;
 import java.util.*;
 import java.util.concurrent.*;
 
-/** Embedded same-origin administrator console. SQL work stays in TitleService's bounded worker. */
-public final class AdminWebServer implements AutoCloseable {
+/**
+ * Pure Manager-hosted module routes for MemorialTitles (no standalone HTTP listener or accounts).
+ */
+public final class AdminWebServer {
     public interface Host {
         Set<UUID> online();
 
         void mirror();
 
-        CompletableFuture<Path> backup(TitleService.Actor actor);
-
         CompletableFuture<Void> reload(TitleService.Actor actor);
-
-        default void requestAvatar(UUID id, String nonce) {}
-
-        default boolean platformAvailable() {
-            return false;
-        }
-
-        default boolean bridgeAuthority(HttpExchange e, String path) {
-            return false;
-        }
-
-        default boolean platformAdmin(UUID id) {
-            return false;
-        }
-
-        default boolean publicRoute(HttpExchange e, String path) throws Exception {
-            return false;
-        }
-
-        default int httpThreads() {
-            return 4;
-        }
-
-        default boolean adminRoute(
-                HttpExchange e,
-                String path,
-                TitleService.Actor actor,
-                java.util.function.BooleanSupplier authorized)
-                throws Exception {
-            return false;
-        }
     }
-
-    private record Session(
-            String username, UUID player, long accountVersion, String csrf, long expires) {}
 
     private record PlayerRow(
             UUID id,
@@ -69,8 +35,6 @@ public final class AdminWebServer implements AutoCloseable {
             boolean online,
             boolean admin,
             long avatarVersion) {}
-
-    private record Rate(long start, int count) {}
 
     private record TitleHolder(UUID id, String name, long acquiredAt, long avatarVersion) {}
 
@@ -85,48 +49,7 @@ public final class AdminWebServer implements AutoCloseable {
 
     private final TitleService service;
     private final Host host;
-    private final WebConfig config;
-    private final Path backupFolder;
-    public final AccountStore accounts;
-    public final AvatarStore avatars;
-    private final HttpServer http;
-    private final ExecutorService executor;
-    private final Map<String, Session> sessions = new ConcurrentHashMap<>();
-    private final Map<String, Rate> rates = new HashMap<>();
-    private static final SecureRandom RANDOM = new SecureRandom();
-
-    public AdminWebServer(
-            TitleService service,
-            Host host,
-            WebConfig config,
-            Path accountFolder,
-            Path backupFolder)
-            throws Exception {
-        this.service = service;
-        this.host = host;
-        this.config = config;
-        this.backupFolder = backupFolder.toAbsolutePath().normalize();
-        accounts = new AccountStore(accountFolder);
-        avatars = new AvatarStore(accountFolder.resolve("avatars"), host::requestAvatar);
-        service.attachPlayerAssets(avatars, id -> host.online().contains(id));
-        http = HttpServer.create(new InetSocketAddress(config.bind(), config.port()), 32);
-        executor =
-                new ThreadPoolExecutor(
-                        Math.max(4, Math.min(16, host.httpThreads())),
-                        Math.max(4, Math.min(16, host.httpThreads())),
-                        0,
-                        TimeUnit.MILLISECONDS,
-                        new ArrayBlockingQueue<>(64),
-                        r -> {
-                            Thread t = new Thread(r, "MemorialTitles-Web");
-                            t.setDaemon(true);
-                            return t;
-                        },
-                        new ThreadPoolExecutor.AbortPolicy());
-        http.setExecutor(executor);
-        http.createContext("/", this::handle);
-        http.start();
-    }
+    private final java.util.function.ToLongFunction<UUID> platformAvatarVersion;
 
     AdminWebServer(
             TitleService service,
@@ -135,128 +58,10 @@ public final class AdminWebServer implements AutoCloseable {
         this.service = service;
         this.host = host;
         this.platformAvatarVersion = avatarVersion;
-        this.config = null;
-        this.backupFolder = null;
-        this.accounts = null;
-        this.avatars = null;
-        this.http = null;
-        this.executor = null;
     }
-
-    private java.util.function.ToLongFunction<UUID> platformAvatarVersion;
 
     private long avatarVersion(UUID player) {
-        return platformAvatarVersion == null
-                ? avatars.version(player)
-                : platformAvatarVersion.applyAsLong(player);
-    }
-
-    public int port() {
-        return http.getAddress().getPort();
-    }
-
-    public String address() {
-        return config.publicUrl().isEmpty() ? "http://<服务器IP>:" + port() : config.publicUrl();
-    }
-
-    private static String token() {
-        byte[] bytes = new byte[32];
-        RANDOM.nextBytes(bytes);
-        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
-    }
-
-    private static String digest(String value) {
-        try {
-            return HexFormat.of()
-                    .formatHex(
-                            MessageDigest.getInstance("SHA-256")
-                                    .digest(value.getBytes(StandardCharsets.UTF_8)));
-        } catch (Exception e) {
-            throw new IllegalStateException(e);
-        }
-    }
-
-    private synchronized void rate(String key, int limit) {
-        long now = System.currentTimeMillis();
-        if (rates.size() > 4096) rates.entrySet().removeIf(e -> now - e.getValue().start() > 60000);
-        if (rates.size() > 8192) throw new Failure(429, "请求过多，请稍后重试");
-        Rate old = rates.get(key);
-        Rate next =
-                old == null || now - old.start() > 60000
-                        ? new Rate(now, 1)
-                        : new Rate(old.start(), old.count() + 1);
-        rates.put(key, next);
-        if (next.count() > limit) throw new Failure(429, "请求过于频繁，请一分钟后再试");
-    }
-
-    private void handle(HttpExchange exchange) {
-        try {
-            headers(exchange);
-            String path = exchange.getRequestURI().getPath();
-            if (!validHost(exchange.getRequestHeaders().getFirst("Host"))
-                    && !host.bridgeAuthority(exchange, path))
-                throw new Failure(403, "访问地址未允许，请使用服务器IP和端口");
-            if (host.publicRoute(exchange, path)) return;
-            if (path.startsWith("/api/")) {
-                rate("api:" + exchange.getRemoteAddress().getAddress().getHostAddress(), 600);
-                if (!Set.of("GET", "POST").contains(exchange.getRequestMethod()))
-                    throw new Failure(405, "不支持的请求方法");
-                if (exchange.getRequestMethod().equals("POST")) {
-                    String origin = exchange.getRequestHeaders().getFirst("Origin");
-                    String local = "http://" + exchange.getRequestHeaders().getFirst("Host");
-                    if (origin == null
-                            || !(origin.equals(local)
-                                    || origin.equals(config.publicUrl())
-                                    || config.extraOrigins().contains(origin)))
-                        throw new Failure(403, "请求来源不匹配，请从管理台本身操作");
-                    if (!Optional.ofNullable(exchange.getRequestHeaders().getFirst("Content-Type"))
-                            .orElse("")
-                            .toLowerCase(Locale.ROOT)
-                            .startsWith("application/json")) throw new Failure(415, "请使用JSON请求");
-                }
-                api(exchange, path);
-            } else {
-                if (!exchange.getRequestMethod().equals("GET")) throw new Failure(405, "不支持的请求方法");
-                assets(exchange, path);
-            }
-        } catch (Throwable error) {
-            // Exchange may already be closed after a client disconnect; never expose stack
-            // traces/secrets.
-            try {
-                Throwable cause = error;
-                while (cause.getCause() != null
-                        && (cause instanceof CompletionException
-                                || cause instanceof ExecutionException
-                                || cause instanceof java.lang.reflect.InvocationTargetException))
-                    cause = cause.getCause();
-                int code =
-                        cause instanceof Failure f
-                                ? f.status
-                                : cause instanceof SecurityException
-                                        ? 403
-                                        : cause instanceof IllegalArgumentException
-                                                        || cause instanceof JsonParseException
-                                                ? 400
-                                                : cause instanceof TimeoutException
-                                                        ? 504
-                                                        : cause instanceof java.sql.SQLException
-                                                                ? 503
-                                                                : 409;
-                String message =
-                        cause instanceof java.sql.SQLException
-                                ? "数据库连接或事务失败，请检查服务端数据库状态"
-                                : cause instanceof Failure
-                                                || cause instanceof IllegalArgumentException
-                                                || cause instanceof IllegalStateException
-                                                || cause instanceof SecurityException
-                                        ? Objects.toString(cause.getMessage(), "请求无效")
-                                        : "操作失败，请查看服务端日志或稍后重试";
-                json(exchange, code, Map.of("error", message));
-            } catch (Exception ignored) {
-            }
-        } finally {
-            exchange.close();
-        }
+        return platformAvatarVersion == null ? 0 : platformAvatarVersion.applyAsLong(player);
     }
 
     static void moduleFailure(HttpExchange exchange, Throwable error) throws IOException {
@@ -289,124 +94,6 @@ public final class AdminWebServer implements AutoCloseable {
                                 ? Objects.toString(cause.getMessage(), "请求无效")
                                 : "操作失败，请查看服务端日志或稍后重试";
         json(exchange, status, Map.of("error", message));
-    }
-
-    private void headers(HttpExchange e) {
-        e.getResponseHeaders().set("X-Content-Type-Options", "nosniff");
-        e.getResponseHeaders().set("Referrer-Policy", "no-referrer");
-        e.getResponseHeaders().set("X-Frame-Options", "DENY");
-        e.getResponseHeaders().set("Cache-Control", "no-store");
-        e.getResponseHeaders()
-                .set(
-                        "Content-Security-Policy",
-                        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src"
-                                + " 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none';"
-                                + " object-src 'none'; base-uri 'none'; form-action 'self'");
-    }
-
-    private boolean validHost(String authority) {
-        if (authority == null
-                || authority.contains("@")
-                || authority.contains("/")
-                || authority.contains("\\")) return false;
-        if (!config.publicUrl().isEmpty()
-                && authority.equalsIgnoreCase(URI.create(config.publicUrl()).getRawAuthority()))
-            return true;
-        try {
-            URI uri = URI.create("http://" + authority);
-            String host = uri.getHost();
-            if (uri.getPort() != port() || host == null) return false;
-            if (host.equals("localhost") || host.equals("[::1]")) return true;
-            if (host.matches("\\d{1,3}(\\.\\d{1,3}){3}"))
-                return Arrays.stream(host.split("\\.")).allMatch(n -> Integer.parseInt(n) <= 255);
-            return host.matches("\\[[a-fA-F0-9:]+\\]");
-        } catch (Exception e) {
-            return false;
-        }
-    }
-
-    private void api(HttpExchange e, String path) throws Exception {
-        boolean post = e.getRequestMethod().equals("POST");
-        if (path.equals("/api/login") && post) {
-            rate("login:" + e.getRemoteAddress().getAddress().getHostAddress(), 10);
-            if (!service.healthy() && !host.platformAvailable())
-                throw new Failure(503, "数据库暂不可用，请稍后登录");
-            JsonObject body = body(e);
-            AccountStore.Account account =
-                    accounts.verify(text(body, "username", 64), text(body, "password", 256));
-            if (account == null
-                    || !(host.platformAdmin(account.player())
-                            || service.snapshot().admins().contains(account.player())))
-                throw new Failure(401, "用户名、密码或管理授权无效");
-            long now = System.currentTimeMillis();
-            sessions.entrySet().removeIf(entry -> entry.getValue().expires() < now);
-            if (sessions.size() >= 512) throw new Failure(503, "会话数量已满，请稍后登录");
-            String raw = token();
-            Session session =
-                    new Session(
-                            account.username(),
-                            account.player(),
-                            account.version(),
-                            token(),
-                            now + config.sessionMinutes() * 60000L);
-            sessions.put(digest(raw), session);
-            cookie(e, raw, config.sessionMinutes() * 60);
-            json(e, 200, me(session));
-            return;
-        }
-        Session session = session(e);
-        if (post
-                && !MessageDigest.isEqual(
-                        session.csrf().getBytes(StandardCharsets.UTF_8),
-                        Optional.ofNullable(e.getRequestHeaders().getFirst("X-CSRF-Token"))
-                                .orElse("")
-                                .getBytes(StandardCharsets.UTF_8)))
-            throw new Failure(403, "会话验证失败，请重新登录");
-        if (path.equals("/api/logout") && post) {
-            sessions.remove(sessionKey(e));
-            cookie(e, "", 0);
-            json(e, 200, Map.of("ok", true));
-            return;
-        }
-        AccountStore.Account account = accounts.get(session.username());
-        if (account == null || account.version() != session.accountVersion())
-            throw new Failure(401, "密码已变更或账号已移除，请重新登录");
-        TitleService.Actor actor =
-                host.platformAdmin(session.player())
-                        ? new TitleService.Actor(session.player(), session.username(), false, true)
-                        : TitleService.Actor.player(session.player());
-        TitleService.requireAdmin(service.snapshot(), actor);
-        Snapshot s = service.snapshot();
-        Map<String, String> q = query(e);
-        if (path.equals("/api/me") && !post) {
-            json(e, 200, me(session));
-            return;
-        }
-        if (path.equals("/api/password") && post) {
-            JsonObject b = body(e);
-            if (!accounts.changePassword(
-                    session.username(), text(b, "current", 256), text(b, "password", 128)))
-                throw new Failure(400, "当前密码不正确");
-            sessions.entrySet()
-                    .removeIf(entry -> entry.getValue().username().equals(session.username()));
-            cookie(e, "", 0);
-            json(e, 200, Map.of("ok", true));
-            return;
-        }
-        if (host.adminRoute(
-                e,
-                path,
-                actor,
-                () -> {
-                    AccountStore.Account current = accounts.get(session.username());
-                    return current != null
-                            && current.version() == session.accountVersion()
-                            && session.expires() > System.currentTimeMillis()
-                            && sessions.containsValue(session)
-                            && (host.platformAdmin(session.player())
-                                    || service.snapshot().admins().contains(session.player()));
-                })) return;
-        moduleApi(e, path, actor);
     }
 
     /** Invoked only after the platform authenticates the actor and validates CSRF. */
@@ -525,14 +212,6 @@ public final class AdminWebServer implements AutoCloseable {
             json(e, 200, Map.of("ok", true, "removedHolders", removed));
             return;
         }
-        if (path.startsWith("/api/avatars/") && !post) {
-            String value = path.substring("/api/avatars/".length());
-            if (!value.endsWith(".png")) throw new Failure(404, "头像不存在");
-            UUID id = UUID.fromString(value.substring(0, value.length() - 4));
-            if (!s.players().containsKey(id)) throw new Failure(404, "玩家未登记");
-            bytes(e, 200, avatars.head(id), "image/png");
-            return;
-        }
         if (path.equals("/api/players") && !post) {
             String search = q.getOrDefault("q", "").toLowerCase(Locale.ROOT);
             if (search.length() > 128) throw new IllegalArgumentException("搜索文字过长");
@@ -637,16 +316,12 @@ public final class AdminWebServer implements AutoCloseable {
         if (path.equals("/api/player-delete/preview") && post) {
             JsonObject b = body(e);
             UUID id = UUID.fromString(text(b, "player", 36));
-            if (accounts != null && accounts.list().stream().anyMatch(a -> a.endsWith(" → " + id)))
-                throw new Failure(409, "该玩家关联网页账号，不属于本次玩家资料清理范围");
             json(e, 200, await(service.deletePreview(actor, id)));
             return;
         }
         if (path.equals("/api/player-delete/confirm") && post) {
             JsonObject b = body(e);
             UUID id = UUID.fromString(text(b, "player", 36));
-            if (accounts != null && accounts.list().stream().anyMatch(a -> a.endsWith(" → " + id)))
-                throw new Failure(409, "该玩家关联网页账号，不能从玩家资料入口清除");
             await(
                     service.deletePlayer(
                             actor, id, text(b, "stamp", 64), text(b, "confirmName", 64)));
@@ -747,70 +422,6 @@ public final class AdminWebServer implements AutoCloseable {
             json(e, 200, Map.of("ok", true));
             return;
         }
-        if (path.equals("/api/backups") && !post) {
-            json(e, 200, listBackups());
-            return;
-        }
-        if (path.equals("/api/backup") && post) {
-            Path file = await(host.backup(actor));
-            json(e, 200, Map.of("file", file.getFileName().toString()));
-            return;
-        }
-        if (path.startsWith("/api/backups/") && !post) {
-            String tail = path.substring("/api/backups/".length());
-            boolean checksum = tail.endsWith("/checksum");
-            String suffix = checksum ? "/checksum" : "/download";
-            if (!tail.endsWith(suffix)) throw new Failure(404, "下载不存在");
-            String name = tail.substring(0, tail.length() - suffix.length());
-            Path file = backupFile(name);
-            if (checksum) file = file.resolveSibling(file.getFileName() + ".sha256");
-            if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)
-                    || Files.size(file) > (checksum ? 4096 : 64L * 1024 * 1024))
-                throw new Failure(404, "备份或校验文件不存在");
-            e.getResponseHeaders()
-                    .set(
-                            "Content-Disposition",
-                            "attachment; filename=\"" + file.getFileName() + "\"");
-            bytes(
-                    e,
-                    200,
-                    Files.readAllBytes(file),
-                    checksum ? "text/plain; charset=utf-8" : "application/gzip");
-            return;
-        }
-        if (path.equals("/api/backup-preview") && post) {
-            String name = text(body(e), "file", 160);
-            Backup.Archive archive = await(service.background(() -> Backup.read(backupFile(name))));
-            String message = await(service.importPreview(actor, archive));
-            long conflicts =
-                    archive.titles().stream()
-                            .filter(
-                                    t ->
-                                            s.titles().containsKey(t.id())
-                                                    && !s.titles().get(t.id()).equals(t))
-                            .count();
-            json(
-                    e,
-                    200,
-                    Map.of(
-                            "message",
-                            message,
-                            "titles",
-                            archive.titles().size(),
-                            "players",
-                            archive.players().size(),
-                            "owned",
-                            archive.owned().size(),
-                            "audit",
-                            archive.audit().size(),
-                            "admins",
-                            archive.admins().size(),
-                            "conflicts",
-                            conflicts,
-                            "createdAt",
-                            archive.createdAt()));
-            return;
-        }
         if (path.equals("/api/definitions") && !post) {
             e.getResponseHeaders()
                     .set("Content-Disposition", "attachment; filename=\"definitions.json\"");
@@ -901,10 +512,9 @@ public final class AdminWebServer implements AutoCloseable {
                 "managed",
                 service.managed(),
                 "version",
-                "0.5.0-hub.2");
+                "1.0.0");
     }
 
-    // Match the web console's pinyin/letter ordering, including natural numeric names.
     private static int compareNames(String a, String b, java.text.Collator collator) {
         int i = 0, j = 0;
         while (i < a.length() && j < b.length()) {
@@ -937,102 +547,6 @@ public final class AdminWebServer implements AutoCloseable {
         if (left.isEmpty() || right.isEmpty())
             return left.isEmpty() == right.isEmpty() ? 0 : left.isEmpty() ? 1 : -1;
         return compareNames(left, right, collator) * (descending ? -1 : 1);
-    }
-
-    private Map<String, Object> me(Session session) {
-        Profile p = service.snapshot().players().get(session.player());
-        return Map.of(
-                "username",
-                session.username(),
-                "player",
-                session.player(),
-                "playerName",
-                p == null ? session.player().toString() : p.name(),
-                "csrf",
-                session.csrf(),
-                "expiresAt",
-                session.expires());
-    }
-
-    private Session session(HttpExchange e) {
-        Session s = sessions.get(sessionKey(e));
-        if (s == null || s.expires() < System.currentTimeMillis()) {
-            sessions.remove(sessionKey(e));
-            throw new Failure(401, "请登录管理控制台");
-        }
-        return s;
-    }
-
-    private String sessionKey(HttpExchange e) {
-        for (String pair :
-                Optional.ofNullable(e.getRequestHeaders().getFirst("Cookie"))
-                        .orElse("")
-                        .split(";")) {
-            String value = pair.trim();
-            String prefix = "MTSESSION_" + port() + "=";
-            if (value.startsWith(prefix)) {
-                String raw = value.substring(prefix.length());
-                if (raw.length() > 1 && raw.startsWith("\"") && raw.endsWith("\""))
-                    raw = raw.substring(1, raw.length() - 1);
-                return digest(raw);
-            }
-        }
-        return "";
-    }
-
-    private void cookie(HttpExchange e, String value, int seconds) {
-        e.getResponseHeaders()
-                .add(
-                        "Set-Cookie",
-                        "MTSESSION_"
-                                + port()
-                                + "="
-                                + value
-                                + "; Path=/; HttpOnly; SameSite=Strict; Max-Age="
-                                + seconds
-                                + (config.publicUrl().startsWith("https://") ? "; Secure" : ""));
-    }
-
-    private List<Map<String, Object>> listBackups() throws Exception {
-        if (!Files.isDirectory(backupFolder)) return List.of();
-        try (var files = Files.list(backupFolder)) {
-            List<Map<String, Object>> out = new ArrayList<>();
-            for (Path p :
-                    files.filter(
-                                    f ->
-                                            f.getFileName()
-                                                            .toString()
-                                                            .matches("[a-zA-Z0-9_.-]+\\.json\\.gz")
-                                                    && Files.isRegularFile(
-                                                            f, LinkOption.NOFOLLOW_LINKS))
-                            .sorted(Comparator.reverseOrder())
-                            .limit(2000)
-                            .toList())
-                out.add(
-                        Map.of(
-                                "file",
-                                p.getFileName().toString(),
-                                "bytes",
-                                Files.size(p),
-                                "modified",
-                                Files.getLastModifiedTime(p).toMillis(),
-                                "checksum",
-                                Files.isRegularFile(
-                                        p.resolveSibling(p.getFileName() + ".sha256"),
-                                        LinkOption.NOFOLLOW_LINKS)));
-            return List.copyOf(out);
-        }
-    }
-
-    private Path backupFile(String name) {
-        if (!name.matches("[a-zA-Z0-9_.-]+\\.json\\.gz"))
-            throw new IllegalArgumentException("只接受备份目录内的备份文件名");
-        Path path = backupFolder.resolve(name).normalize();
-        if (!path.getParent().equals(backupFolder)
-                || Files.isSymbolicLink(path)
-                || Files.isSymbolicLink(path.resolveSibling(path.getFileName() + ".sha256")))
-            throw new IllegalArgumentException("备份路径无效");
-        return path;
     }
 
     private static <T> T await(CompletableFuture<T> future) throws Exception {
@@ -1088,33 +602,6 @@ public final class AdminWebServer implements AutoCloseable {
         return JsonParser.parseString(raw).getAsJsonObject();
     }
 
-    private void assets(HttpExchange e, String path) throws Exception {
-        if (path.contains("..") || path.contains("\\") || path.indexOf('\0') >= 0)
-            throw new Failure(404, "页面不存在");
-        if (path.equals("/") || !path.substring(path.lastIndexOf('/') + 1).contains("."))
-            path = "/index.html";
-        String type =
-                path.endsWith(".html")
-                        ? "text/html; charset=utf-8"
-                        : path.endsWith(".js")
-                                ? "text/javascript; charset=utf-8"
-                                : path.endsWith(".css")
-                                        ? "text/css; charset=utf-8"
-                                        : path.endsWith(".woff2")
-                                                ? "font/woff2"
-                                                : path.endsWith(".svg")
-                                                        ? "image/svg+xml"
-                                                        : path.endsWith(".png")
-                                                                ? "image/png"
-                                                                : "application/octet-stream";
-        try (InputStream stream = AdminWebServer.class.getResourceAsStream("/web" + path)) {
-            if (stream == null) throw new Failure(404, "网页资源未找到，请使用包含网页的完整模组JAR");
-            if (path.startsWith("/assets/"))
-                e.getResponseHeaders().set("Cache-Control", "public, max-age=31536000, immutable");
-            bytes(e, 200, stream.readAllBytes(), type);
-        }
-    }
-
     private static void json(HttpExchange e, int status, Object value) throws IOException {
         bytes(
                 e,
@@ -1130,13 +617,5 @@ public final class AdminWebServer implements AutoCloseable {
         try (OutputStream out = e.getResponseBody()) {
             out.write(value);
         }
-    }
-
-    @Override
-    public void close() {
-        if (http != null) http.stop(1);
-        if (executor != null) executor.shutdownNow();
-        if (avatars != null) avatars.close();
-        sessions.clear();
     }
 }

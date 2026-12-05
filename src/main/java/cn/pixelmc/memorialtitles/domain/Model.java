@@ -5,6 +5,7 @@ import com.google.gson.GsonBuilder;
 import com.google.gson.JsonDeserializer;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+
 import java.util.*;
 
 /** Platform-independent data. All offsets are visible Unicode code-point offsets, zero-based. */
@@ -22,13 +23,22 @@ public final class Model {
                                         if (!json.isJsonObject())
                                             throw new IllegalArgumentException("称号卡片样式须为对象");
                                         JsonObject value = json.getAsJsonObject();
-                                        if (!Set.of("badge", "rarity", "theme")
+                                        if (!Set.of(
+                                                        "badge",
+                                                        "rarity",
+                                                        "theme",
+                                                        "edition",
+                                                        "editionSubtitle",
+                                                        "editionSeal")
                                                 .containsAll(value.keySet()))
                                             throw new IllegalArgumentException("称号卡片样式包含未知字段");
                                         return new Presentation(
                                                 preset(value, "badge", "leaf"),
                                                 preset(value, "rarity", "none"),
-                                                preset(value, "theme", "slate"));
+                                                preset(value, "theme", "slate"),
+                                                preset(value, "edition", "none"),
+                                                preset(value, "editionSubtitle", ""),
+                                                preset(value, "editionSeal", ""));
                                     })
                     .create();
 
@@ -148,17 +158,36 @@ public final class Model {
         }
     }
 
-    /** Visual metadata only; the integer icon remains resource-pack CustomModelData. */
-    public record Presentation(String badge, String rarity, String theme) {
+    /** Visual metadata only; edition fields remain optional and backward-compatible. */
+    public record Presentation(
+            String badge,
+            String rarity,
+            String theme,
+            String edition,
+            String editionSubtitle,
+            String editionSeal) {
+        public Presentation(String badge, String rarity, String theme) {
+            this(badge, rarity, theme, "none", "", "");
+        }
+
         public Presentation {
             badge = badge == null ? "leaf" : badge;
             rarity = rarity == null ? "none" : rarity;
             theme = theme == null ? "slate" : theme;
-            TitlePresentation.validate(badge, rarity, theme);
+            edition = edition == null || edition.isBlank() ? "none" : edition;
+            editionSubtitle = editionSubtitle == null ? "" : editionSubtitle.trim();
+            editionSeal = editionSeal == null ? "" : editionSeal.trim();
+            if (editionSubtitle.length() > 32) throw new IllegalArgumentException("典藏副标题最多 32 字");
+            if (editionSeal.length() > 8) throw new IllegalArgumentException("典藏印章最多 8 字");
+            TitlePresentation.validate(badge, rarity, theme, edition);
+        }
+
+        public boolean limited() {
+            return !"none".equals(edition);
         }
 
         public static Presentation defaults() {
-            return new Presentation("leaf", "none", "slate");
+            return new Presentation("leaf", "none", "slate", "none", "", "");
         }
     }
 
@@ -497,7 +526,7 @@ public final class Model {
 
         public List<Title> catalogue(UUID viewer) {
             return titles.values().stream()
-                    .filter(t -> t.visible || ownership(viewer, t.id) != null)
+                    .filter(t -> (t.visible && t.issuable) || ownership(viewer, t.id) != null)
                     .sorted(Comparator.comparingInt(Title::order).thenComparing(Title::id))
                     .toList();
         }

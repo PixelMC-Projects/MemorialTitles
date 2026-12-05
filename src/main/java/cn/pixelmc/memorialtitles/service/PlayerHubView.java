@@ -3,18 +3,29 @@ package cn.pixelmc.memorialtitles.service;
 import static cn.pixelmc.memorialtitles.domain.Model.*;
 
 import cn.pixelmc.memorialtitles.domain.TitlePresentation;
+
 import com.google.gson.*;
+
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.*;
 
-/** Explicit own-player projection. Never serialize Snapshot or another player's ownership. */
+/** Explicit player-safe projections. Never serialize Snapshot or private ownership. */
 public final class PlayerHubView {
     public static final int PAGE_SIZE = 20;
     public static final int MAX_PAGE_SIZE = 100;
     public static final int MAX_PAGE_BYTES = 450 * 1024;
+    public static final int MAX_FELLOW_COLLECTORS = 4;
     public static final Set<String> ACTIONS =
-            Set.of("snapshot", "catalogue", "equip", "visibility", "displayPreferences");
+            Set.of(
+                    "snapshot",
+                    "catalogue",
+                    "equip",
+                    "visibility",
+                    "publicCollection",
+                    "displayPreferences",
+                    "playerTitles",
+                    "claim");
 
     public static void validate(String action, JsonObject payload) {
         Set<String> keys =
@@ -22,20 +33,37 @@ public final class PlayerHubView {
                     case "snapshot" -> Set.of();
                     case "catalogue" -> Set.of("cursor", "limit");
                     case "equip" -> Set.of("title", "expectedRevision");
-                    case "visibility" -> Set.of("visible", "expectedRevision");
+                    case "visibility", "publicCollection" -> Set.of("visible", "expectedRevision");
                     case "displayPreferences" -> Set.of("head", "chat", "tab", "expectedRevision");
+                    case "playerTitles" -> Set.of("playerId");
+                    case "claim" -> Set.of("titleId", "operationId");
                     default -> throw new IllegalArgumentException("不支持的称号操作");
                 };
         if (!keys.containsAll(payload.keySet())) throw new IllegalArgumentException("称号请求包含不支持的字段");
         if (action.equals("equip")) string(payload, "title", 64);
-        if (action.equals("visibility")) bool(payload, "visible");
+        if (action.equals("visibility") || action.equals("publicCollection"))
+            bool(payload, "visible");
         if (action.equals("displayPreferences")) {
             bool(payload, "head");
             bool(payload, "chat");
             bool(payload, "tab");
         }
-        if (!Set.of("snapshot", "catalogue").contains(action))
-            string(payload, "expectedRevision", 64);
+        if (action.equals("playerTitles")) {
+            String raw = string(payload, "playerId", 36);
+            try {
+                UUID.fromString(raw);
+            } catch (IllegalArgumentException invalid) {
+                throw new IllegalArgumentException("目标玩家标识无效");
+            }
+        }
+        if (action.equals("claim")) {
+            String titleId = string(payload, "titleId", 64);
+            String opId = string(payload, "operationId", 96);
+            if (titleId.isBlank() || opId.isBlank())
+                throw new IllegalArgumentException("领取称号参数不完整");
+        }
+        if (Set.of("equip", "visibility", "publicCollection", "displayPreferences")
+                .contains(action)) string(payload, "expectedRevision", 64);
         if (action.equals("catalogue")) {
             string(payload, "cursor", 96);
             if (!payload.has("limit")
@@ -65,11 +93,71 @@ public final class PlayerHubView {
         return value.getAsBoolean();
     }
 
+    /** Compute per-title chronological ownership list (known players only). */
+    private static Map<String, List<Owned>> ownersByTitle(Snapshot state) {
+        Map<String, List<Owned>> grouped = new HashMap<>();
+        for (Owned item : state.owned().values()) {
+            if (!state.players().containsKey(item.player())) continue;
+            grouped.computeIfAbsent(item.title(), ignored -> new ArrayList<>()).add(item);
+        }
+        Comparator<Owned> order =
+                Comparator.comparingLong(Owned::acquiredAt)
+                        .thenComparing(o -> o.player().toString());
+        for (List<Owned> list : grouped.values()) list.sort(order);
+        return grouped;
+    }
+
+    private static boolean publicCollectionVisible(Snapshot state, UUID player) {
+        boolean anyOwned = false;
+        for (Owned item : state.owned().values()) {
+            if (!item.player().equals(player)) continue;
+            anyOwned = true;
+            if (item.publicCollection()) return true;
+        }
+        return !anyOwned;
+    }
+
+    private static JsonObject buildTitleRow(
+            Snapshot state, Title title, Owned owned, UUID viewer, List<Owned> titleOwners) {
+        JsonObject row = JSON.toJsonTree(title).getAsJsonObject();
+        row.addProperty("owned", owned != null);
+        row.addProperty("acquiredAt", owned == null ? 0 : owned.acquiredAt());
+        row.addProperty("publicCollection", owned != null && owned.publicCollection());
+        row.addProperty("publicDisplay", owned != null && owned.publicDisplay());
+        row.add("palette", JSON.toJsonTree(TitlePresentation.resolve(title.presentation())));
+
+        int holders = titleOwners == null ? 0 : titleOwners.size();
+        int serial = 0;
+        JsonArray fellows = new JsonArray();
+        if (titleOwners != null) {
+            for (int i = 0; i < titleOwners.size(); i++) {
+                Owned entry = titleOwners.get(i);
+                if (owned != null && entry.player().equals(owned.player())) serial = i + 1;
+                if (entry.publicCollection()
+                        && !entry.player().equals(viewer)
+                        && fellows.size() < MAX_FELLOW_COLLECTORS) {
+                    Profile profile = state.players().get(entry.player());
+                    if (profile != null) {
+                        JsonObject member = new JsonObject();
+                        member.addProperty("playerId", profile.id().toString());
+                        member.addProperty("name", profile.name());
+                        fellows.add(member);
+                    }
+                }
+            }
+        }
+        row.addProperty("holders", holders);
+        row.addProperty("serial", serial);
+        row.add("fellowCollectors", fellows);
+        return row;
+    }
+
     private static JsonObject full(Snapshot state, UUID player) {
         JsonObject out = new JsonObject();
         out.addProperty(
                 "equippedTitle",
                 state.hasEquippedTitle(player) ? state.equipped().get(player) : "");
+        out.addProperty("publicCollectionVisible", publicCollectionVisible(state, player));
         DisplayPreferences preferences = state.displayPreferences(player);
         out.add(
                 "displayPreferences",
@@ -91,16 +179,44 @@ public final class PlayerHubView {
                                 state.settings().chat(),
                                 "tab",
                                 state.settings().tab())));
+        Map<String, List<Owned>> grouped = ownersByTitle(state);
         JsonArray rows = new JsonArray();
         for (Title title : state.catalogue(player)) {
-            JsonObject row = JSON.toJsonTree(title).getAsJsonObject();
             Owned owned = state.ownership(player, title.id());
-            row.addProperty("owned", owned != null);
-            row.addProperty("acquiredAt", owned == null ? 0 : owned.acquiredAt());
-            row.addProperty("publicCollection", owned != null && owned.publicCollection());
-            row.addProperty("publicDisplay", owned != null && owned.publicDisplay());
-            row.add("palette", JSON.toJsonTree(TitlePresentation.resolve(title.presentation())));
-            rows.add(row);
+            rows.add(buildTitleRow(state, title, owned, player, grouped.get(title.id())));
+        }
+        out.add("titles", rows);
+        return out;
+    }
+
+    /** Public collection projection for viewing another player's profile title library. */
+    public static JsonObject playerTitles(Snapshot state, UUID viewer, UUID target) {
+        JsonObject out = new JsonObject();
+        out.addProperty("playerId", target.toString());
+        Profile profile = state.players().get(target);
+        out.addProperty("playerName", profile == null ? "" : profile.name());
+        boolean self = target.equals(viewer);
+        boolean publicVisible = publicCollectionVisible(state, target);
+        out.addProperty("publicVisible", publicVisible);
+        JsonArray rows = new JsonArray();
+        if (publicVisible || self) {
+            Map<String, List<Owned>> grouped = ownersByTitle(state);
+            List<Owned> ownedList =
+                    state.owned().values().stream()
+                            .filter(
+                                    o ->
+                                            o.player().equals(target)
+                                                    && (self || o.publicCollection()))
+                            .sorted(
+                                    Comparator.comparingLong(Owned::acquiredAt)
+                                            .reversed()
+                                            .thenComparing(Owned::title))
+                            .toList();
+            for (Owned item : ownedList) {
+                Title title = state.titles().get(item.title());
+                if (title == null) continue;
+                rows.add(buildTitleRow(state, title, item, viewer, grouped.get(title.id())));
+            }
         }
         out.add("titles", rows);
         return out;
@@ -138,7 +254,6 @@ public final class PlayerHubView {
         JsonArray all = out.getAsJsonArray("titles"), rows = new JsonArray();
         if (offset < 0 || offset > all.size()) throw new IllegalArgumentException("称号分页游标无效");
         int end = offset;
-        // Leave room for envelope/revision/cursor and stop explicitly at the byte budget.
         int bytes = 2048;
         while (end < all.size() && end - offset < limit) {
             JsonElement row = all.get(end);

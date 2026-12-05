@@ -3,11 +3,11 @@ loaderVersion="[47,)"
 license="Apache-2.0"
 [[mods]]
 modId="memorialtitles"
-version="${version}"
+version="${file.jarVersion}"
 displayName="MemorialTitles 纪念称号"
 logoFile="logo.png"
 authors="PixelMC"
-description='''跨存档称号收藏、隐私与管理。需配置独立 MariaDB。'''
+description='''PixelMC 生态跨周目纪念称号核心组件，由 Manager 统一托管、Hub 负责展示与管理。'''
 [[dependencies.memorialtitles]]
 modId="forge"
 mandatory=true

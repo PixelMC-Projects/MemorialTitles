@@ -4,9 +4,10 @@ import static cn.pixelmc.memorialtitles.domain.Model.JSON;
 
 import cn.pixelmc.memorialtitles.persistence.ChangeJournal;
 import cn.pixelmc.memorialtitles.service.TitleService;
+
 import com.google.gson.*;
 import com.sun.net.httpserver.HttpExchange;
-import java.nio.file.Path;
+
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Function;
@@ -36,11 +37,6 @@ public final class TitlesPlatformAdapter {
 
                             public void mirror() {
                                 call("titles.mirror", null);
-                            }
-
-                            public CompletableFuture<Path> backup(TitleService.Actor actor) {
-                                return CompletableFuture.failedFuture(
-                                        new IllegalStateException("请通过 Manager 统一备份"));
                             }
 
                             public CompletableFuture<Void> reload(TitleService.Actor actor) {
@@ -146,7 +142,7 @@ public final class TitlesPlatformAdapter {
                                 "mt_notifications",
                                 "mt_display_preferences")));
         manifest.add("fields", new JsonArray());
-        manifest.add("capabilities", JSON.toJsonTree(List.of("client-avatar")));
+        manifest.add("capabilities", new JsonArray());
         return manifest;
     }
 }

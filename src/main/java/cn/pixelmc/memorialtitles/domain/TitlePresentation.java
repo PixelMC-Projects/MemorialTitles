@@ -1,13 +1,11 @@
 package cn.pixelmc.memorialtitles.domain;
 
-import static cn.pixelmc.memorialtitles.domain.Model.JSON;
-
 import com.google.gson.*;
+
 import java.io.*;
 import java.nio.charset.StandardCharsets;
-import java.util.*;
 
-/** Canonical preset file is also imported by the web editor; clients receive resolved RGB. */
+/** Canonical preset file is shared by the Manager web editor; clients receive resolved metadata. */
 public final class TitlePresentation {
     private static final JsonObject PRESETS = load();
 
@@ -31,21 +29,55 @@ public final class TitlePresentation {
     }
 
     public static void validate(String badge, String rarity, String theme) {
+        validate(badge, rarity, theme, "none");
+    }
+
+    public static void validate(String badge, String rarity, String theme, String edition) {
         find("badges", badge);
         find("rarities", rarity);
         find("themes", theme);
+        find("editions", edition == null || edition.isEmpty() ? "none" : edition);
     }
 
-    public record Palette(int accent, int light, int rarityColor, String rarityLabel) {}
+    public record Palette(
+            int accent,
+            int light,
+            int rarityColor,
+            String rarityLabel,
+            String edition,
+            String editionLabel,
+            String editionTag,
+            String editionSubtitle,
+            String editionSeal) {}
 
     public static Palette resolve(Model.Presentation presentation) {
         JsonObject theme = find("themes", presentation.theme()),
-                rarity = find("rarities", presentation.rarity());
+                rarity = find("rarities", presentation.rarity()),
+                editionObj = find("editions", presentation.edition());
+        String editionId = presentation.edition();
+        boolean limited = !editionId.equals("none");
+        String subtitle =
+                limited
+                        ? (!presentation.editionSubtitle().isBlank()
+                                ? presentation.editionSubtitle().trim()
+                                : editionObj.get("subtitle").getAsString())
+                        : "";
+        String seal =
+                limited
+                        ? (!presentation.editionSeal().isBlank()
+                                ? presentation.editionSeal().trim()
+                                : editionObj.get("seal").getAsString())
+                        : "";
         return new Palette(
                 theme.get("accent").getAsInt(),
                 theme.get("light").getAsInt(),
                 rarity.get("color").getAsInt(),
-                rarity.get("label").getAsString());
+                rarity.get("label").getAsString(),
+                editionId,
+                limited ? editionObj.get("label").getAsString() : "",
+                limited ? editionObj.get("tag").getAsString() : "",
+                subtitle,
+                seal);
     }
 
     private TitlePresentation() {}

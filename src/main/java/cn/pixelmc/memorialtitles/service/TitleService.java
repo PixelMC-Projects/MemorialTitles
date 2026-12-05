@@ -4,7 +4,9 @@ import static cn.pixelmc.memorialtitles.domain.Model.*;
 
 import cn.pixelmc.memorialtitles.persistence.ChangeJournal;
 import cn.pixelmc.memorialtitles.persistence.Database;
+
 import com.google.gson.*;
+
 import java.sql.SQLException;
 import java.util.*;
 import java.util.concurrent.*;
@@ -58,7 +60,9 @@ public final class TitleService implements AutoCloseable {
     private volatile long directoryExpires;
     private volatile Predicate<UUID> hubAdmission = id -> false;
 
-    /** Runtime binds its admitted online-session set; queued writes recheck inside the transaction. */
+    /**
+     * Runtime binds its admitted online-session set; queued writes recheck inside the transaction.
+     */
     public void attachHubAdmission(Predicate<UUID> value) {
         hubAdmission = Objects.requireNonNull(value);
     }
@@ -168,7 +172,10 @@ public final class TitleService implements AutoCloseable {
     }
 
     private <T> CompletableFuture<T> remoteCall(
-            boolean reconcileOnCommit, String method, java.lang.reflect.Type type, Object... arguments) {
+            boolean reconcileOnCommit,
+            String method,
+            java.lang.reflect.Type type,
+            Object... arguments) {
         JsonArray args = new JsonArray();
         for (Object argument : arguments) args.add(JSON.toJsonTree(argument));
         return remote.call(method, args)
@@ -186,13 +193,15 @@ public final class TitleService implements AutoCloseable {
                                 throw new CompletionException(
                                         new IllegalStateException("称号数据库暂不可用"));
                             }
-                            if (response.has("snapshot") && !response.get("snapshot").isJsonNull()) {
+                            if (response.has("snapshot")
+                                    && !response.get("snapshot").isJsonNull()) {
                                 publish(
                                         JSON.fromJson(
                                                         response.get("snapshot"),
                                                         SnapshotTransfer.class)
                                                 .snapshot());
-                                // A reply containing only a player view does not advance this cache.
+                                // A reply containing only a player view does not advance this
+                                // cache.
                                 remote.confirmSnapshot(response);
                             }
                             healthy = true;
@@ -200,7 +209,9 @@ public final class TitleService implements AutoCloseable {
                                 throw new CompletionException(
                                         new IllegalStateException(
                                                 response.get("error").getAsString()));
-                            if (reconcileOnCommit && !worker.isShutdown() && remote.snapshotOutdated(response)) {
+                            if (reconcileOnCommit
+                                    && !worker.isShutdown()
+                                    && remote.snapshotOutdated(response)) {
                                 reconcileRemote();
                             }
                             return type == Void.class
@@ -346,8 +357,9 @@ public final class TitleService implements AutoCloseable {
                     long now = System.currentTimeMillis();
                     Profile p = managed() ? globalProfile(id) : new Profile(id, name, now, now);
                     tx.sql(
-                            "INSERT INTO mt_players(uuid,name,joined_at,last_seen) VALUES(?,?,?,?) ON DUPLICATE"
-                                    + " KEY UPDATE name=VALUES(name),last_seen=VALUES(last_seen)",
+                            "INSERT INTO mt_players(uuid,name,joined_at,last_seen) VALUES(?,?,?,?)"
+                                + " ON DUPLICATE KEY UPDATE"
+                                + " name=VALUES(name),last_seen=VALUES(last_seen)",
                             id.toString(),
                             p.name(),
                             p.joinedAt(),
@@ -608,8 +620,8 @@ public final class TitleService implements AutoCloseable {
                     else {
                         owned(s, id, title);
                         tx.sql(
-                                "INSERT INTO mt_equipped(player,title) VALUES(?,?) ON DUPLICATE KEY UPDATE"
-                                        + " title=VALUES(title)",
+                                "INSERT INTO mt_equipped(player,title) VALUES(?,?) ON DUPLICATE KEY"
+                                    + " UPDATE title=VALUES(title)",
                                 id.toString(),
                                 title);
                     }
@@ -629,8 +641,19 @@ public final class TitleService implements AutoCloseable {
             return CompletableFuture.failedFuture(error);
         }
         if (remote != null) {
-            boolean displayWrite = Set.of("equip", "visibility", "displayPreferences").contains(action);
+            boolean displayWrite =
+                    Set.of("equip", "visibility", "publicCollection", "displayPreferences", "claim")
+                            .contains(action);
             return remoteCall(displayWrite, "playerHub", JsonObject.class, player, action, payload);
+        }
+        if (action.equals("playerTitles")) {
+            UUID target = UUID.fromString(PlayerHubView.string(payload, "playerId", 36));
+            return background(
+                    () -> {
+                        if (!hubAdmission.test(player))
+                            throw new SecurityException("玩家会话已失效，请重新打开");
+                        return PlayerHubView.playerTitles(snapshot(), player, target);
+                    });
         }
         return write(
                 tx -> {
@@ -644,7 +667,8 @@ public final class TitleService implements AutoCloseable {
                     if (managed()) globalProfile(player);
                     else if (!state.players().containsKey(player))
                         throw new SecurityException("称号玩家资料尚未就绪，请稍后重试");
-                    if (!Set.of("snapshot", "catalogue").contains(action)) {
+                    if (Set.of("equip", "visibility", "publicCollection", "displayPreferences")
+                            .contains(action)) {
                         if (!PlayerHubView.revision(state, player)
                                 .equals(PlayerHubView.string(payload, "expectedRevision", 64)))
                             throw new IllegalStateException("称号资料已更新，请重新载入后操作");
@@ -664,7 +688,8 @@ public final class TitleService implements AutoCloseable {
                                             player.toString());
                                 else
                                     tx.sql(
-                                            "INSERT INTO mt_equipped(player,title) VALUES(?,?) ON DUPLICATE KEY UPDATE title=VALUES(title)",
+                                            "INSERT INTO mt_equipped(player,title) VALUES(?,?) ON"
+                                                + " DUPLICATE KEY UPDATE title=VALUES(title)",
                                             player.toString(),
                                             title);
                                 tx.audit(player.toString(), "EQUIP", player.toString(), title, "");
@@ -677,7 +702,8 @@ public final class TitleService implements AutoCloseable {
                             boolean visible = PlayerHubView.bool(payload, "visible");
                             if (owned.publicDisplay() != visible) {
                                 tx.sql(
-                                        "UPDATE mt_owned SET display_public=? WHERE player=? AND title=?",
+                                        "UPDATE mt_owned SET display_public=? WHERE player=? AND"
+                                            + " title=?",
                                         visible,
                                         player.toString(),
                                         title);
@@ -688,6 +714,19 @@ public final class TitleService implements AutoCloseable {
                                         title,
                                         owned.publicCollection() + "/" + visible);
                             }
+                        }
+                        case "publicCollection" -> {
+                            boolean visible = PlayerHubView.bool(payload, "visible");
+                            tx.sql(
+                                    "UPDATE mt_owned SET collection_public=? WHERE player=?",
+                                    visible,
+                                    player.toString());
+                            tx.audit(
+                                    player.toString(),
+                                    "COLLECTION_PRIVACY",
+                                    player.toString(),
+                                    "",
+                                    Boolean.toString(visible));
                         }
                         case "displayPreferences" -> {
                             DisplayPreferences before = state.displayPreferences(player);
@@ -711,6 +750,37 @@ public final class TitleService implements AutoCloseable {
                                                 + ",tab="
                                                 + after.tab());
                             }
+                        }
+                        case "claim" -> {
+                            String titleId = PlayerHubView.string(payload, "titleId", 64);
+                            String opId = PlayerHubView.string(payload, "operationId", 96);
+                            Title title = state.titles().get(titleId);
+                            if (title == null) throw new IllegalArgumentException("目标称号不存在");
+                            if (!title.issuable()) throw new IllegalStateException("该称号已停发，无法领取");
+                            known(tx, state, player);
+                            boolean alreadyOwned = state.ownership(player, titleId) != null;
+                            if (!alreadyOwned) {
+                                long now = System.currentTimeMillis();
+                                tx.sql(
+                                        "INSERT INTO"
+                                            + " mt_owned(player,title,acquired_at,collection_public,display_public)"
+                                            + " VALUES(?,?,?,TRUE,TRUE)",
+                                        player.toString(),
+                                        titleId,
+                                        now);
+                                tx.audit(
+                                        player.toString(),
+                                        "CLAIM",
+                                        player.toString(),
+                                        titleId,
+                                        "op=" + opId);
+                            }
+                            JsonObject result =
+                                    PlayerHubView.page(
+                                            tx.snapshot(), player, null, PlayerHubView.PAGE_SIZE);
+                            result.addProperty("claimed", !alreadyOwned);
+                            result.addProperty("alreadyOwned", alreadyOwned);
+                            return result;
                         }
                         default -> {
                             /* snapshot/catalogue validated above; read only */
@@ -737,7 +807,8 @@ public final class TitleService implements AutoCloseable {
                 tx -> {
                     owned(tx.snapshot(), id, title);
                     tx.sql(
-                            "UPDATE mt_owned SET collection_public=?,display_public=? WHERE player=? AND title=?",
+                            "UPDATE mt_owned SET collection_public=?,display_public=? WHERE"
+                                + " player=? AND title=?",
                             collection,
                             display,
                             id.toString(),
@@ -961,18 +1032,23 @@ public final class TitleService implements AutoCloseable {
                                                                                 .joining(","));
                                             }
                                             String where =
-                                                    " WHERE NOT EXISTS (SELECT 1 FROM mt_audit_hidden h WHERE"
-                                                            + " h.audit_id=a.id) AND (?='' OR FIND_IN_SET(a.action,?)>0) AND"
-                                                            + " (?='' OR a.target=?) AND (?='' OR a.title=?) AND (?='' OR"
-                                                            + " INSTR(CONVERT(CONCAT_WS('"
-                                                            + " ',a.actor,a.target,a.title,a.reason,a.action,p.name,t.name,d.definition)"
-                                                            + " USING utf8mb4) COLLATE utf8mb4_unicode_ci, CONVERT(? USING"
-                                                            + " utf8mb4) COLLATE utf8mb4_unicode_ci)>0 OR"
-                                                            + " FIND_IN_SET(a.actor,?)>0 OR FIND_IN_SET(a.target,?)>0)";
+                                                    " WHERE NOT EXISTS (SELECT 1 FROM"
+                                                        + " mt_audit_hidden h WHERE"
+                                                        + " h.audit_id=a.id) AND (?='' OR"
+                                                        + " FIND_IN_SET(a.action,?)>0) AND (?='' OR"
+                                                        + " a.target=?) AND (?='' OR a.title=?) AND"
+                                                        + " (?='' OR INSTR(CONVERT(CONCAT_WS('"
+                                                        + " ',a.actor,a.target,a.title,a.reason,a.action,p.name,t.name,d.definition)"
+                                                        + " USING utf8mb4) COLLATE"
+                                                        + " utf8mb4_unicode_ci, CONVERT(? USING"
+                                                        + " utf8mb4) COLLATE utf8mb4_unicode_ci)>0"
+                                                        + " OR FIND_IN_SET(a.actor,?)>0 OR"
+                                                        + " FIND_IN_SET(a.target,?)>0)";
                                             String from =
-                                                    " FROM mt_audit a LEFT JOIN mt_players p ON p.uuid=a.actor LEFT JOIN"
-                                                            + " mt_players t ON t.uuid=a.target LEFT JOIN mt_titles d ON"
-                                                            + " d.id=a.title";
+                                                    " FROM mt_audit a LEFT JOIN mt_players p ON"
+                                                        + " p.uuid=a.actor LEFT JOIN mt_players t"
+                                                        + " ON t.uuid=a.target LEFT JOIN mt_titles"
+                                                        + " d ON d.id=a.title";
                                             Object[] values = {
                                                 action,
                                                 action,
@@ -992,12 +1068,16 @@ public final class TitleService implements AutoCloseable {
                                             List<Long> categoryCounts;
                                             try (var stmt =
                                                     tx.connection.prepareStatement(
-                                                            "SELECT COUNT(*), COALESCE(SUM(a.action IN ('GRANT','REVOKE')),0),"
-                                                                    + " COALESCE(SUM(a.action IN"
-                                                                    + " ('TITLE_SAVE','TITLE_DELETE','RELOAD')),0) FROM mt_audit a"
-                                                                    + " WHERE NOT EXISTS (SELECT 1 FROM mt_audit_hidden h WHERE"
-                                                                    + " h.audit_id=a.id) AND (?='' OR a.target=?) AND (?='' OR"
-                                                                    + " a.title=?)")) {
+                                                            "SELECT COUNT(*), COALESCE(SUM(a.action"
+                                                                + " IN ('GRANT','REVOKE')),0),"
+                                                                + " COALESCE(SUM(a.action IN"
+                                                                + " ('TITLE_SAVE','TITLE_DELETE','RELOAD')),0)"
+                                                                + " FROM mt_audit a WHERE NOT"
+                                                                + " EXISTS (SELECT 1 FROM"
+                                                                + " mt_audit_hidden h WHERE"
+                                                                + " h.audit_id=a.id) AND (?='' OR"
+                                                                + " a.target=?) AND (?='' OR"
+                                                                + " a.title=?)")) {
                                                 stmt.setString(1, player);
                                                 stmt.setString(2, player);
                                                 stmt.setString(3, title);
@@ -1034,7 +1114,8 @@ public final class TitleService implements AutoCloseable {
                                                             "SELECT a.*"
                                                                     + from
                                                                     + where
-                                                                    + " ORDER BY a.at_ms DESC, a.id DESC LIMIT ? OFFSET ?")) {
+                                                                    + " ORDER BY a.at_ms DESC, a.id"
+                                                                    + " DESC LIMIT ? OFFSET ?")) {
                                                 for (int i = 0; i < values.length; i++)
                                                     stmt.setObject(i + 1, values[i]);
                                                 stmt.setInt(values.length + 1, size);
@@ -1081,16 +1162,19 @@ public final class TitleService implements AutoCloseable {
                         tx.displayPreferences(to, s.displayPreferences(from));
                     tx.sql("DELETE FROM mt_display_preferences WHERE player=?", from.toString());
                     tx.sql(
-                            "INSERT INTO mt_owned SELECT ?,title,acquired_at,collection_public,display_public"
-                                    + " FROM mt_owned WHERE player=?",
+                            "INSERT INTO mt_owned SELECT"
+                                + " ?,title,acquired_at,collection_public,display_public FROM"
+                                + " mt_owned WHERE player=?",
                             to.toString(),
                             from.toString());
                     tx.sql(
-                            "INSERT INTO mt_receipts SELECT ?,title,claimed_at FROM mt_receipts WHERE player=?",
+                            "INSERT INTO mt_receipts SELECT ?,title,claimed_at FROM mt_receipts"
+                                + " WHERE player=?",
                             to.toString(),
                             from.toString());
                     tx.sql(
-                            "INSERT INTO mt_equipped SELECT ?,title FROM mt_equipped WHERE player=?",
+                            "INSERT INTO mt_equipped SELECT ?,title FROM mt_equipped WHERE"
+                                + " player=?",
                             to.toString(),
                             from.toString());
                     tx.sql("DELETE FROM mt_owned WHERE player=?", from.toString());
@@ -1234,8 +1318,9 @@ public final class TitleService implements AutoCloseable {
         List<Long> history = new ArrayList<>();
         try (var stmt =
                 tx.connection.prepareStatement(
-                        "SELECT a.id FROM mt_audit a WHERE (a.target=? OR a.actor=?) AND NOT EXISTS (SELECT 1"
-                                + " FROM mt_audit_hidden h WHERE h.audit_id=a.id) ORDER BY a.id")) {
+                        "SELECT a.id FROM mt_audit a WHERE (a.target=? OR a.actor=?) AND NOT EXISTS"
+                            + " (SELECT 1 FROM mt_audit_hidden h WHERE h.audit_id=a.id) ORDER BY"
+                            + " a.id")) {
             stmt.setString(1, id.toString());
             stmt.setString(2, id.toString());
             try (var r = stmt.executeQuery()) {
@@ -1343,49 +1428,6 @@ public final class TitleService implements AutoCloseable {
                 });
     }
 
-    public CompletableFuture<Backup.Archive> export(Actor actor) {
-        if (remote != null) return remoteCall("export", Backup.Archive.class, actor);
-
-        return background(
-                () ->
-                        db.transaction(
-                                        tx -> {
-                                            requireAdmin(tx.snapshot(), actor);
-                                            return Backup.capture(tx);
-                                        })
-                                .result());
-    }
-
-    public CompletableFuture<String> importPreview(Actor actor, Backup.Archive archive) {
-        if (remote != null) return remoteCall("importPreview", String.class, actor, archive);
-
-        Backup.validate(archive);
-        return background(
-                () ->
-                        db.transaction(
-                                        tx -> {
-                                            Snapshot s = tx.snapshot();
-                                            requireAdmin(s, actor);
-                                            return Backup.preview(s, archive);
-                                        })
-                                .result());
-    }
-
-    public CompletableFuture<Void> restoreEmpty(Actor actor, Backup.Archive archive) {
-        if (remote != null) return remoteCall("restoreEmpty", Void.class, actor, archive);
-
-        Backup.validate(archive);
-        return write(
-                tx -> {
-                    if (!actor.console) throw new SecurityException("完整恢复仅控制台可执行");
-                    Snapshot s = tx.snapshot();
-                    if (!s.titles().isEmpty() || !s.players().isEmpty() || !tx.history(1).isEmpty())
-                        throw new IllegalStateException("完整恢复只允许空数据库，以免覆盖现有数据");
-                    Backup.restore(tx, archive);
-                    return null;
-                });
-    }
-
     private static List<UUID> targets(Collection<UUID> ids) {
         var result = List.copyOf(new LinkedHashSet<>(ids));
         if (result.isEmpty() || result.size() > 1000)
@@ -1398,8 +1440,8 @@ public final class TitleService implements AutoCloseable {
             Profile p = globalProfile(id);
             // Materialize only for an actual business operation, without login/reward side effects.
             tx.sql(
-                    "INSERT INTO mt_players(uuid,name,joined_at,last_seen) VALUES(?,?,?,?)"
-                            + " ON DUPLICATE KEY UPDATE name=VALUES(name),last_seen=VALUES(last_seen)",
+                    "INSERT INTO mt_players(uuid,name,joined_at,last_seen) VALUES(?,?,?,?) ON"
+                        + " DUPLICATE KEY UPDATE name=VALUES(name),last_seen=VALUES(last_seen)",
                     id.toString(),
                     p.name(),
                     p.joinedAt(),
