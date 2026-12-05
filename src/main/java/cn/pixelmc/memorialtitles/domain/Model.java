@@ -5,6 +5,7 @@ import com.google.gson.GsonBuilder;
 import com.google.gson.JsonDeserializer;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonSerializer;
 
 import java.util.*;
 
@@ -15,32 +16,51 @@ public final class Model {
                     .disableHtmlEscaping()
                     .setPrettyPrinting()
                     // Validate before Gson's reflective record constructor can wrap a useful edit
-                    // error.
-                    .registerTypeAdapter(
-                            Presentation.class,
-                            (JsonDeserializer<Presentation>)
-                                    (json, type, context) -> {
-                                        if (!json.isJsonObject())
-                                            throw new IllegalArgumentException("称号卡片样式须为对象");
-                                        JsonObject value = json.getAsJsonObject();
-                                        if (!Set.of(
-                                                        "badge",
-                                                        "rarity",
-                                                        "theme",
-                                                        "edition",
-                                                        "editionSubtitle",
-                                                        "editionSeal")
-                                                .containsAll(value.keySet()))
-                                            throw new IllegalArgumentException("称号卡片样式包含未知字段");
-                                        return new Presentation(
-                                                preset(value, "badge", "leaf"),
-                                                preset(value, "rarity", "none"),
-                                                preset(value, "theme", "slate"),
-                                                preset(value, "edition", "none"),
-                                                preset(value, "editionSubtitle", ""),
-                                                preset(value, "editionSeal", ""));
-                                    })
+                    // error, and omit default non-limited edition fields so older game-server
+                    // MemorialTitles (0.5.0-hub.3) can parse ordinary title snapshots during
+                    // rollout.
+                    .registerTypeAdapter(Presentation.class, new PresentationAdapter())
                     .create();
+
+    private static final class PresentationAdapter
+            implements JsonSerializer<Presentation>, JsonDeserializer<Presentation> {
+        @Override
+        public Presentation deserialize(
+                JsonElement json,
+                java.lang.reflect.Type type,
+                com.google.gson.JsonDeserializationContext context) {
+            if (!json.isJsonObject()) throw new IllegalArgumentException("称号卡片样式须为对象");
+            JsonObject value = json.getAsJsonObject();
+            if (!Set.of("badge", "rarity", "theme", "edition", "editionSubtitle", "editionSeal")
+                    .containsAll(value.keySet()))
+                throw new IllegalArgumentException("称号卡片样式包含未知字段");
+            return new Presentation(
+                    preset(value, "badge", "leaf"),
+                    preset(value, "rarity", "none"),
+                    preset(value, "theme", "slate"),
+                    preset(value, "edition", "none"),
+                    preset(value, "editionSubtitle", ""),
+                    preset(value, "editionSeal", ""));
+        }
+
+        @Override
+        public JsonElement serialize(
+                Presentation src,
+                java.lang.reflect.Type type,
+                com.google.gson.JsonSerializationContext context) {
+            JsonObject out = new JsonObject();
+            out.addProperty("badge", src.badge());
+            out.addProperty("rarity", src.rarity());
+            out.addProperty("theme", src.theme());
+            if (src.limited()) {
+                out.addProperty("edition", src.edition());
+                if (!src.editionSubtitle().isEmpty())
+                    out.addProperty("editionSubtitle", src.editionSubtitle());
+                if (!src.editionSeal().isEmpty()) out.addProperty("editionSeal", src.editionSeal());
+            }
+            return out;
+        }
+    }
 
     private static String preset(JsonObject object, String field, String fallback) {
         JsonElement value = object.get(field);
